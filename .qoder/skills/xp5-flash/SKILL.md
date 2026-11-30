@@ -11,6 +11,11 @@ description: XPeng XP5 板子刷机的完整操作流程 —— 设备识别 (Ch
 刷写分四类：大包 (fastboot 全量刷分区)、小包 (部署 /xpilot 应用)、MCU (Aurix A/B 双区)、
 VLMU MCU (OTA 升级)。四类的设备接入方式限制各不相同，选错就会静默失败。
 
+**本流程只用两类东西**：① 刷机包自带的脚本 (`adc_flashall.sh` / `deploy_xpilot_by_adb.sh` /
+`deploy_xpilot.sh`)；② 标准命令 `adb` / `fastboot` / `ssh` / `scp` 加设备上的二进制
+(`/xpilot/aurix_utility/aurix_utility`、`/xpilot/update/update_service`)。
+不依赖任何 GUI 工具，也不引入包外的主机脚本。所有命令都在台架 PC 上执行。
+
 ## 1. 设备拓扑
 
 | ChipMode | 刷机目标 | board-type | ssh IP (免密 root) |
@@ -35,6 +40,13 @@ fastboot devices
 fastboot -s <serial> getvar board-type              # 注意 getvar 输出在 stderr
 ```
 
+也可读设备树判板型（ssh 下尤其有用，不依赖 `version` 命令）：
+
+```bash
+cat /proc/device-tree/board_config/xp_kernel_dts
+# xp5_xccp-a -> SoC_A   xp5_xccp-b -> SoC_B   xp5_xccp-vlm -> SoC_VLMU
+```
+
 ### 硬性约束（选错必失败）
 
 - **Aurix MCU 只能通过 SoC_A 板访问**，`/xpilot/aurix_utility` 只装在这块板上。
@@ -43,8 +55,7 @@ fastboot -s <serial> getvar board-type              # 注意 getvar 输出在 st
 - **大包只能走 USB (adb/fastboot)**。把 ssh 的 IP 当序列号喂给 `adc_flashall.sh`
   必然得到 `Doesn't have a device with serial number <IP>`。
 - **MCU / VLMU MCU 不支持 fastboot 模式**。adb 优先；无 USB 直连但免密 root ssh
-  可达时，auto_flash 会自动回退走 ssh（与小包一致，无需手动开关）。下面的
-  `aurix_v7_xp5.sh` 与手动 adb 命令仍是 adb 通道；ssh 通道由工具内部用 scp/ssh 等价实现。
+  可达时，改用 §6 / §7 给出的 ssh/scp 手动命令（设备侧二进制相同，只是传输换成 ssh/scp）。
 - 小包 adb / ssh 都可以，但设备处于 fastboot 模式时不能刷小包。
 - 探测 ssh 设备在线要**真登一次**（`ssh -o BatchMode=yes root@<ip> true`）。
   只 TCP 连 22 端口会误判：端口通但免密没配好、或 IP 被别的机器占着时，
@@ -70,8 +81,8 @@ fastboot -s <serial> getvar board-type              # 注意 getvar 输出在 st
 | `xpilot*` | xp5 小包 | `deploy_xpilot*.sh` |
 | `VLMU<数字>*` 且名字含 `ENG` | vlmu 大包 | `adc_flashall.sh` |
 | `vlmu*` | vlmu 小包 | `deploy_xpilot*.sh` |
-| `XPilot_AURIX*` | MCU | `aurix_v7_xp5.sh` |
-| `VLMUMCU_*`、`*_VLMU_*` | VLMU MCU | `update_service` OTA |
+| `XPilot_AURIX*` | MCU | adb/ssh + `aurix_utility` (A/B 双区) |
+| `VLMUMCU_*`、`*_VLMU_*` | VLMU MCU | adb/ssh + `update_service` OTA |
 
 `VLMU` 大包必须同时满足"VLMU 后紧跟数字"和"含 ENG"，否则会把
 `VLMU_EEA36_*_ULTRA.zip` 这类非刷机产物误当成大包。
@@ -84,19 +95,18 @@ fastboot -s <serial> getvar board-type              # 注意 getvar 输出在 st
 多目标一起刷时严格按 **MCU → 大包 → 小包**，任一失败即停，不要继续后面的目标。
 大包会重写整个分区（含 product.img 与 xpilot 分区），小包只覆盖 /xpilot 下的应用文件，
 **小包必须在大包之后**，顺序反了小包会被大包冲掉。MCU（Aurix）独立于 SoC 分区，
-先刷不影响后续大包/小包（MCU 刷完 SoC_A 会重启，下个任务重探设备时会等它回来）。
+先刷不影响后续大包/小包（MCU 刷完 SoC_A 会重启，下个任务重探设备时要等它回来）。
 
 **每个任务开始前重新探测设备。** 上一个任务结尾通常会让板子重启
-（大包 `Rebooting`、小包 deploy 结尾 `begin reboot xpu process...`），
+（大包 `Rebooting`、小包 deploy 结尾 `begin reboot xpu process...`、MCU `--reboot=1`），
 旧快照必然过期——典型错误是 fastboot 刷完重启进 adb，却仍被当成 fastboot 而跳过小包。
 
 板子重启回来要 1~2 分钟。判据用"**这块板之前探测到过、现在不见了**"：
-之前见过 → 视为正在重启，轮询等待（上限 300s，对齐 `aurix_v7_xp5.sh` 的
-`wait_device_online` 60×5s；轮询间隔 10s，因为每轮探测本身要几秒）。
-从头到尾没出现过的板 → 立即跳过，白等只会拖慢整批任务。
+之前见过 → 视为正在重启，轮询等待（上限 300s，即 60×5s；每轮探测本身要几秒，
+间隔可放宽到 10s）。从头到尾没出现过的板 → 立即跳过，白等只会拖慢整批任务。
 
-注意"设备在线但接入方式不对"（如只有 ssh 而任务是大包）会让 serial 非空，
-从而绕过基于"serial 为空"的等待逻辑；接入方式过滤要在选 serial 的那一步就做掉。
+注意"设备在线但接入方式不对"（如只有 ssh 而任务是大包）不能算"设备就绪"：
+选设备时就要按刷法过滤接入方式（大包只认 adb/fastboot），否则会把 ssh IP 当序列号。
 
 ## 4. 大包 — adc_flashall.sh
 
@@ -153,6 +163,11 @@ timeout 60s ./platform-tools/linux/fastboot -s <serial> getvar board-type
 直接重跑即可；重跑前若板子卡在 fastboot 里，先 `fastboot -s <serial> reboot` 退回 adb，
 因为脚本开头要靠 `adb devices` 认板型。
 
+另一种失败：`An instance of adc_flashall.sh is already running` → 脚本开头的单实例保护
+拦下了本次调用，rc=1，**一个分区都没刷**。重启过电脑却仍报这句，多半是残留的 lock/pid
+文件（写在磁盘上、重启不清）而非活进程；查 `pgrep -af adc_flashall.sh` 确认无活进程后，
+清掉脚本目录里的残留锁文件再重跑。详见 references/troubleshooting.md。
+
 前置条件：
 - 依赖包内 `platform-tools/linux/fastboot`，**只能在 Linux 上刷**。
 - `/tmp` 会被 fastboot 用来暂存大镜像（xpilot.img 约 5GB），空间不足会卡在 `Sending sparse`。
@@ -172,6 +187,8 @@ cd "$(dirname "$deploy")"
 chmod +x deploy_xpilot_by_adb.sh
 ./deploy_xpilot_by_adb.sh xp5_a
 ```
+
+无 USB 但 ssh 可达时，改用包内 ssh 版（参数相同）：`./deploy_xpilot.sh xp5_a`。
 
 **adb 版流程**：`kernel_dts is xp5_a` → `Found device: <serial>` → `stop all apps` →
 reboot 进 no_auto_launch（等 offline 再等 online）→ `start to scp xp5 package`
@@ -209,32 +226,26 @@ Aurix 不能刷自己正在执行的区，所以流程永远是：**先刷对侧
 校验区确实切过去了 → 再刷原来那侧**，两轮下来双区都是新固件。
 
 hex 文件来自 `XPilot_AURIX*` 包，解压后取 `*_APPA.hex` 与 `*_APPB.hex` 各一个
-（找到多个时取一个即可，两者必须配套同一次构建）。
-
-### 6.1 用 aurix_v7_xp5.sh
+（找到多个时取一个即可，两者必须配套同一次构建）：
 
 ```bash
 tar -xzf XPilot_AURIX*.tar.gz -C <work>
-cp "$(find <work> -type f -name '*_APPA.hex' | head -1)" <aurix 脚本目录>/
-cp "$(find <work> -type f -name '*_APPB.hex' | head -1)" <aurix 脚本目录>/
-cd <aurix 脚本目录>
-./aurix_v7_xp5.sh -s <SoC_A 的 serial>      # 末尾加 S 刷 slave Aurix (--m=1)
+APPA=$(find <work> -type f -name '*_APPA.hex' | head -1)
+APPB=$(find <work> -type f -name '*_APPB.hex' | head -1)
 ```
 
-`-s` 省略时脚本自己遍历 adb 设备找 `ChipMode == SoC_A` 的那个。
-两个 hex **必须和脚本同目录**（脚本用 `ls ./ | grep -E '_APPA\.hex$'` 找）。
+设备侧二进制（装在 SoC_A 板上，不是主机脚本）：
 
-脚本内部就是 6.2 的七步，额外做了两件自动化：刷完 `sleep 30` 并等设备回online；
-第一轮刷完校验区已切换，不等则 `Switch failed! Cannot Start Flash!` 退出 1。
+```bash
+AURIX=/xpilot/aurix_utility/aurix_utility
+FLASHDRV=/xpilot/aurix_utility/FlashDrv/FlashDrv.hex
+REMOTE=/xdata/latest_aurix
+SLAVE=""            # 刷 slave Aurix 时改成 " --m=1"（注意前导空格）
+```
 
-**注意最后一轮刷完脚本不做任何校验就 `exit 0`**，第二次刷写成没成功它不管，
-要确认得自己再跑一次 `aurix_utility -v` 看版本。
+### 6.1 adb 通道（首选，已台架实测）
 
-### 6.2 没有 aurix_v7_xp5.sh 时，直接用 adb 刷
-
-全部命令都在台架 PC 上执行，`DEV` 是 **SoC_A** 板的 adb serial。
-
-**第 0 步 — 找到 SoC_A 设备**
+`DEV` 是 **SoC_A** 板的 adb serial。先找它：
 
 ```bash
 for s in $(adb devices | awk 'NR>1 && $2=="device" {print $1}'); do
@@ -247,14 +258,6 @@ done
 取打印 `SoC_A` 的那个 serial。`/xpilot/aurix_utility` 只装在 SoC_A 板上，
 在别的板上跑会得到 `No such file or directory` 和空的版本号。
 
-```bash
-DEV=<SoC_A 的 serial>
-SLAVE=""            # 刷 slave Aurix 时改成 " --m=1"（注意前导空格）
-AURIX=/xpilot/aurix_utility/aurix_utility
-FLASHDRV=/xpilot/aurix_utility/FlashDrv/FlashDrv.hex
-REMOTE=/xdata/latest_aurix
-```
-
 **第 1 步 — 确认设备在线**
 
 ```bash
@@ -266,8 +269,6 @@ adb -s "$DEV" get-state          # 必须输出 device
 **第 2 步 — 推送 hex**
 
 ```bash
-APPA=$(find <work> -type f -name '*_APPA.hex' | head -1)
-APPB=$(find <work> -type f -name '*_APPB.hex' | head -1)
 adb -s "$DEV" shell 'chmod 777 /xdata'
 adb -s "$DEV" shell "rm -rf $REMOTE"
 adb -s "$DEV" shell "mkdir -p $REMOTE"
@@ -312,8 +313,9 @@ adb -s "$DEV" get-state          # 轮询直到输出 device，上限 300s
 adb -s "$DEV" shell "$AURIX -v$SLAVE" | tr -d '\r' | grep "Aurix active boot"
 ```
 
-现在必须显示**刚刷的那个区**（第 4 步刷了 B 就得显示 `:B`）。
-不一致说明切区失败 —— **立即停止**，不要继续刷另一侧，否则两个区可能都是坏的。
+现在必须显示**刚刷的那个区**（第 4 步刷了 B 就得显示 `:B`）。切区可能慢于 adb 回
+online，刚回来时 `-v` 未必反映新区，故**有限重试只重读、绝不刷写**（如 6 次 × 5s）。
+重试耗尽仍不符 → 切区失败，**立即停止**，不要继续刷另一侧，否则两个区可能都是坏的。
 
 **第 7 步 — 刷另一侧**
 
@@ -324,7 +326,7 @@ adb -s "$DEV" shell "$AURIX --update=$REMOTE/$(basename "$APPA"),$FLASHDRV --reb
 sleep 30
 ```
 
-**第 8 步 — 自己校验（脚本版没有这一步）**
+**第 8 步 — 自己校验（不能省）**
 
 等设备回来后确认版本与运行区：
 
@@ -333,39 +335,98 @@ adb -s "$DEV" get-state
 adb -s "$DEV" shell "$AURIX -v$SLAVE" | tr -d '\r'
 ```
 
-核对版本号是刚刷的那个，且 `Aurix active boot` 落在预期区上。
+核对版本号是刚刷的那个，且 `Aurix active boot` 落在预期区上。第二轮刷完没有任何
+自动校验，成没成全靠这一步。
+
+### 6.2 ssh 通道（无 USB 时）
+
+设备侧命令与 6.1 完全相同，只是把 `adb -s "$DEV" shell "<cmd>"` 换成
+`ssh <opts> root@<SoC_A IP> "<cmd>"`，把 `adb push` 换成 `scp -O`。统一选项：
+
+```bash
+SSHOPT="-o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+IP=172.20.1.22                       # SoC_A 的 ssh IP
+ssh -p 22 $SSHOPT root@$IP "<远端命令>"
+scp -P 22 -O $SSHOPT <本地文件> root@$IP:<远端路径>
+```
+
+端口flag 别搞混：**ssh 用 `-p 22`，scp 用 `-P 22`**（scp 的小写 `-p` 是「保留时间戳」，
+所以 `$SSHOPT` 里不含端口，端口在每条命令上单独加）。`-O` 强制传统 SCP 协议（板子常无 sftp-server）。
+
+ssh 比 adb 多三道闸，**不能省**：
+
+1. **身份预检**：静态 IP 表可能把 MCU 指向别的板。刷前确认设备树是 SoC_A：
+   ```bash
+   ssh -p 22 $SSHOPT root@$IP "cat /proc/device-tree/board_config/xp_kernel_dts"   # 必须是 xp5_xccp-a
+   ```
+   不是 `xp5_xccp-a` 立即中止（MCU 只能经 SoC_A）。
+2. **文件名闸 + md5 校验**：scp 不像 adb push 自带传输校验。文件名只允许安全字符
+   （字母数字 `._-`，防远端 shell 展开/注入）；推完比对远端 md5 与本地，防截断固件被刷入：
+   ```bash
+   scp -P 22 -O $SSHOPT "$APPA" root@$IP:$REMOTE/
+   ssh -p 22 $SSHOPT root@$IP "md5sum $REMOTE/$(basename "$APPA")"   # 与本地 md5sum 一致才继续
+   ```
+3. **区输出防污染**：ssh 的 banner/MOTD 可能混进 stdout。`aurix_utility -v` 的输出里
+   若**同时**出现 `:A` 与 `:B`，判未知、停止，不冒险刷。
+
+其余步骤（读区 → 刷对侧 → 等回来 → 校验切区 → 刷另一侧 → 校验版本）与 6.1 逐字对应，
+把每条 adb 命令换成上面的 ssh 形式即可。`--reboot=1` 后 ssh 同样会断开，退出码不可信；
+等回来用 `ssh -p 22 $SSHOPT root@$IP true` 轮询（上限 300s）。
+
+> ssh 通道的命令与 adb 等价，但台架实测以 adb 为准；ssh 刷前务必做完上面三道闸。
 
 ### 补充
 
 - **刷 xp5_b 不需要刷 MCU**：A/B 两块 SoC 共用同一个 Aurix，而它只能经 SoC_A 访问。
 - master 与 slave 是两颗独立的 Aurix 芯片，都经 SoC_A 访问，靠 `--m=1` 区分；
   要两颗都更新就把上面第 3~8 步用 `SLAVE=""` 和 `SLAVE=" --m=1"` 各跑一遍。
-- 整个过程中设备会重启两次，adb 断开属正常现象。
+- 整个过程中设备会重启两次，adb/ssh 断开属正常现象。
 
 ## 7. VLMU MCU — OTA 升级
-
-```bash
-adb -s <vlmu serial> push VLMUMCU_xxx.zip /tmp/
-adb -s <vlmu serial> shell killall -9 update_service
-# 然后在设备上执行：
-source /xpilot/xlauncher/scripts/env.bash
-/xpilot/update/update_service -R -i /tmp/VLMUMCU_xxx.zip
-```
 
 外层包（`*_VLMU_*.zip`）要先解压，OTA 包在 `OTAPackage/VLMUMCU_*.zip`；
 `VLMUMCU_*.zip` 本身可直接用，不必解压。找到多个 `VLMUMCU_*` 时取 mtime 最新的那个。
 
-进度和结果**只能从设备日志读**——升级过程 stdout 没有输出，成功后会 `SwitchReboot`
-立刻掉线，之后任何 adb 查询都只会拿到 `device not found`：
+### 7.1 adb 通道（首选）
+
+```bash
+adb -s <vlmu serial> push VLMUMCU_xxx.zip /tmp/
+adb -s <vlmu serial> shell killall -9 update_service
+adb -s <vlmu serial> shell "> /xdata/log/latest/update_service.txt.log"   # 升级前清空, 防残留误判
+# 然后在设备上执行（升级过程 stdout 无输出, 后台跑, 靠日志监控）：
+adb -s <vlmu serial> shell "source /xpilot/xlauncher/scripts/env.bash; \
+    nohup /xpilot/update/update_service -R -i /tmp/VLMUMCU_xxx.zip >/dev/null 2>&1 &"
+```
+
+### 7.2 ssh 通道（无 USB 时）
+
+设备侧命令相同，传输换 scp/ssh（选项同 §6.2）：
+
+```bash
+scp -P 22 -O $SSHOPT VLMUMCU_xxx.zip root@172.20.1.119:/tmp/
+ssh -p 22 $SSHOPT root@172.20.1.119 "md5sum /tmp/VLMUMCU_xxx.zip"        # 与本地一致才继续
+ssh -p 22 $SSHOPT root@172.20.1.119 "killall -9 update_service"
+ssh -p 22 $SSHOPT root@172.20.1.119 "> /xdata/log/latest/update_service.txt.log"
+ssh -p 22 $SSHOPT root@172.20.1.119 "cat /xdata/log/latest/update_service.txt.log"   # 必须为空, 否则中止
+ssh -p 22 $SSHOPT root@172.20.1.119 "source /xpilot/xlauncher/scripts/env.bash; \
+    nohup /xpilot/update/update_service -R -i /tmp/VLMUMCU_xxx.zip >/dev/null 2>&1 &"
+```
+
+ssh 下清空日志后**必须确认确实为空**：残留日志可能含上次的 `Success`，清不干净会误判成功。
+
+### 7.3 读结果（adb / ssh 通用）
+
+进度和结果**只能从设备日志读**——成功后会 `SwitchReboot` 立刻掉线，
+之后任何查询都只会拿到 `device not found`，所以结果要在监控阶段锁存，不能事后重查覆盖：
 
 ```bash
 adb -s <serial> shell "grep 'Current upgrade progress' /xdata/log/latest/update_service.txt.log | tail -1"
+# ssh: ssh -p 22 $SSHOPT root@172.20.1.119 "grep 'Current upgrade progress' /xdata/log/latest/update_service.txt.log | tail -1"
 ```
 
 - 成功：`Upgrade progress 100%.*Success` 或 `FlashExit.*Success`，随后 `SwitchReboot`
 - 失败：日志里出现 `Fail!!!`
-- **设备重启掉线不代表失败**，先读日志再判。启动升级前先清空日志文件
-  （`> /xdata/log/latest/update_service.txt.log`），否则会读到上一次的残留结果。
+- **设备重启掉线不代表失败**，先读日志再判。监控最长约 10 分钟。
 
 ## 8. 成败判定（最容易踩坑）
 
@@ -403,14 +464,20 @@ ERROR: xpilot/version.txt missing EEA   # 脚本自己的中止行（前缀是 x
   之后照常 `reboot xpu` + `===== Copying SW apps Done =====`。实测两次独立刷机都是这样
   且都成功，**不要当失败标记**
 
-大包和 MCU 用退出码判定即可（`adc_flashall.sh` 失败会返回非 0，
+**大包**用退出码判定即可（`adc_flashall.sh` 失败会返回非 0，
 例如 `Error: auto_fastboot_by_usb_id.sh failed` → rc=1）。
-
 大包有一类失败**可以安全重跑**：进 fastboot 超时（只有
 `waiting for device to enter fastboot mode` + `timeout 60s ... getvar board-type`，
 始终没有 `board_type:` 行）。它发生在任何分区被写入之前，详见 §4。
 反过来，一旦日志里出现过 `fastboot_flashall at` / `Sending` / `Flashing`，
 就说明已经动过板子，不能盲目重跑。
+
+**MCU** 不能靠 `--reboot=1` 那条命令的退出码（刷完即重启断连，rc 不可信）。
+判据是：第一轮刷完**区确实切过去了**（§6 第 6 步），第二轮刷完**版本号与运行区核对一致**
+（§6 第 8 步）。切区不符立即停，别刷另一侧。
+
+**VLMU MCU** 只能从设备日志判（§7.3）：`Success` 成功、`Fail!!!` 失败；
+掉线本身不是失败。
 
 ## Resources
 

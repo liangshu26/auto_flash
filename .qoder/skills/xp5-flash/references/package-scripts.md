@@ -208,25 +208,21 @@ xp5_a ERROR: xpilot/version.txt missing EEA: field and remote /product/EEA_TYPE 
 这条 `ERROR:` 行看起来像在说"PDK 太旧"，实际根因是远端文件根本没读到，
 不要照着提示去升级 PDK。
 
-## aurix_v7_xp5.sh \[-s SERIAL\] \[S\]
+## aurix_utility -v（设备侧二进制，MCU 判区用）
+
+MCU 刷机不依赖任何包外主机脚本，直接用 adb/ssh 调 SoC_A 板上的
+`/xpilot/aurix_utility/aurix_utility`。`-v` 输出里靠 `Aurix active boot` 那一行判区：
+含 `:A` → 当前跑 A 区，含 `:B` → 当前跑 B 区。
 
 ```
-Using adb device: <serial>                   <- 未指定 -s 时先打印自动探测过程
-pushing <x_APPA.hex> and <x_APPB.hex> to /xdata/latest_aurix/
-Currently Running on Zone: A
-Currently Flashing Zone: B
-Starting aurix_utility
-FINISH_FLASH_ZONE = 2
-<sleep 30 + 等设备回来>
-FINISH_FLASH_ZONE: 2
-CURR_AURIX_ZONE: 2                           <- 两者必须相等，否则 Switch failed!
-Currently Running on Zone: B
-Currently Flashing Zone: A
-Starting aurix_utility
-<sleep 30，无校验，exit 0>
+Aurix active boot: B
+<版本号 ...>
 ```
 
-`aurix_utility -v` 的输出里靠 `Aurix active boot` 那一行判区：含 `:A` → 当前跑 A 区，
-含 `:B` → 当前跑 B 区。读不到这行（例如 VLMU 板上 `/xpilot/aurix_utility` 不存在，
+读不到这行（例如 VLMU 板上 `/xpilot/aurix_utility` 不存在，
 报 `bash: line 1: /xpilot/aurix_utility/aurix_utility: No such file or directory`）
-就是走错了板子——MCU 只能经 SoC_A。
+就是走错了板子——MCU 只能经 SoC_A。ssh 下 banner/MOTD 可能混进 stdout，
+若同时出现 `:A` 与 `:B` 判未知、停止。
+
+`--update=<应用hex>,<FlashDrv.hex> --reboot=1` 刷指定区，刷完立即重启切区，
+连接当场断开，**这条命令退出码不可信**；成没成靠重启后重读 `-v` 的区与版本号核对。

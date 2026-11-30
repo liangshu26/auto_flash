@@ -3,7 +3,6 @@
 ## 大包报 "Doesn't have a device with serial number 172.20.1.22"
 
 ```
-[INFO] Flash BIG xp5_a via adc_flashall.sh (serial=172.20.1.22)
 No connected fastboot devices detected.
 Doesn't have a device with serial number 172.20.1.22.
 Error: auto_fastboot_by_usb_id.sh failed
@@ -14,14 +13,14 @@ Error: auto_fastboot_by_usb_id.sh failed
 1. 上一轮小包刷完，`deploy_xpilot_by_adb.sh` 结尾 `begin reboot xpu process...`，板子在重启
 2. 重启途中 `adb shell version` 只吐出半截（到 `Built Time: 2026-...` 就断），没有 ChipMode 行
 3. 重试次数不够 → 记成 `ChipMode: unknown`
-4. USB 优先的逻辑靠 ChipMode 去重，`unknown` 挡不住 ssh 补位 → `172.20.1.22 -> SoC_A (ssh 网络)`
-5. 大包的候选设备表没排除 ssh → IP 被当成序列号传给了 fastboot 脚本
+4. 靠 ChipMode 去重时，`unknown` 挡不住 ssh 补位 → `172.20.1.22 -> SoC_A (ssh 网络)`
+5. 大包候选设备没排除 ssh → IP 被当成序列号传给了 fastboot 脚本
 
-**修：** 大包的候选设备表必须排除 ssh（只留 adb/fastboot）；ChipMode 读到截断输出时延长重试。
+**修：** 大包只认 adb/fastboot 设备，候选表里排除 ssh；ChipMode 读到截断输出时延长重试。
 排除 ssh 之后 serial 为空，自然会落进"板子之前见过、现在不见了"的重启等待逻辑。
 
 **注意连带效应：** 只要 ssh 补位成功，serial 就非空，基于"serial 为空"的等待逻辑不会触发，
-板子一秒都不等就直接判跳过或跑错脚本。接入方式过滤必须在选 serial 那一步做掉。
+板子一秒都不等就直接判跳过或跑错脚本。接入方式过滤必须在选设备那一步做掉。
 
 ## 大包偶发进不去 fastboot（可安全重跑）
 
@@ -58,6 +57,27 @@ rc=1
 fastboot mode`、**且没看到** `fastboot_flashall at` / `Sending '` / `Flashing ` /
 `Writing ` 任一条，才允许重试。只判退出码会把刷到一半失败的情况也重刷一遍。
 
+## 大包报 "An instance of adc_flashall.sh is already running"
+
+```
+flash with input usb_id
+An instance of adc_flashall.sh is already running
+rc=1
+```
+
+脚本开头的**单实例保护**拦下了本次调用，一个分区都没刷。两种成因：
+
+1. **真有另一个实例在跑**：上一次大包还在进行（常 20+ 分钟），或上次刷写中途
+   主机/工具被关掉但子进程没被带走，仍在后台刷。`pgrep -af adc_flashall.sh` 能看到。
+   正在正常刷的就等它结束，别并发；卡死的孤儿进程先确认它没在写分区再 kill。
+2. **残留 lock/pid 文件**（重启过电脑却仍报这句时多半是这种）：保护查的是写在磁盘上的
+   锁文件而非活进程，重启不清。上次刷写被重启打断没来得及删锁，或锁文件被打进了 tar.gz，
+   每次新解压都带出来。`pgrep -af adc_flashall.sh` 确认无活进程后，清掉脚本目录里的
+   残留锁/pid 文件再重跑。
+
+判据：这句之后**没有** `board_type:` / `fastboot_flashall at` / `Sending` / `Flashing`，
+说明根本没动板子，清掉锁后重跑安全。
+
 ## ssh 刷机全部失败却报成功
 
 ```
@@ -65,7 +85,6 @@ kex_exchange_identification: Connection closed by remote host
 Connection closed by 172.20.1.22 port 22
 ...
 xp5_a ERROR: xpilot/version.txt missing EEA: field and remote /product/EEA_TYPE not found.
-==== 完成 ====
 ```
 
 `deploy_xpilot.sh` 每条 ssh 都失败，远端版本号全读成空，最后打一行 `ERROR:` 就 **exit 0**。
@@ -91,7 +110,7 @@ rc 仍为 0。对账：xp5 整包约 **12584 个文件 / 4.4 GB**，这里只推
 
 判定必须扫 `adb push error` 横幅和 `adb: error: failed to copy`，光看 rc 会把刷坏的板子判成成功。
 
-## 终端 ssh 不上，但工具显示设备在线
+## ssh 探测说在线，实际命令却全失败
 
 两个独立成因，要分开查：
 
@@ -108,7 +127,7 @@ Offending ECDSA key in /home/xpeng/.ssh/known_hosts:14
 ssh-keygen -f "$HOME/.ssh/known_hosts" -R "172.20.1.22"
 ```
 
-自动化流程应当用 `-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null` 免疫。
+脚本化刷写应当用 `-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null` 免疫。
 `deploy_xpilot.sh` 自己也会 `remove known_hosts`，所以它能自愈而终端不能。
 
 **b) 只探端口不真登**
@@ -141,15 +160,16 @@ ssh -p 22 -o BatchMode=yes -o ConnectTimeout=3 \
 
 ## MCU 刷完不知道成没成
 
-`aurix_v7_xp5.sh` 第二次刷写后只 `sleep 30` 就 `exit 0`，**没有任何校验**。
-要确认自己跑：
+`--update=... --reboot=1` 刷完设备立即重启断连，**那条命令退出码不可信**；
+第二轮刷完也没有任何自动校验。要确认自己跑：
 
 ```bash
 adb -s <SoC_A serial> shell /xpilot/aurix_utility/aurix_utility -v
 ```
 
-看 `Aurix active boot` 与版本号。第一轮刷写有校验（`FINISH_FLASH_ZONE` 必须等于
-重读到的 `CURR_AURIX_ZONE`，不等就 `Switch failed!`），第二轮没有。
+看 `Aurix active boot` 与版本号。第一轮刷完必须校验区已切到刚刷的那侧
+（切区可能慢于 adb 回 online，有限重试只重读、绝不刷写；不符就停，别刷另一侧）；
+第二轮刷完核对版本号是刚刷的那个、运行区落在预期区上。
 
 在 VLMU 板上跑会得到 `bash: line 1: /xpilot/aurix_utility/aurix_utility: No such file or directory`
 和空的 master MCU 版本号——走错板子了，MCU 只能经 SoC_A。
